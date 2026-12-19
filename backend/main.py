@@ -50,12 +50,9 @@ load_dotenv()
 MAX_TEXT_LENGTH = 8000
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_TTS_LENGTH = 600
-RATE_LIMIT_PER_MIN = max(1, int(os.getenv("RATE_LIMIT_PER_MIN", "30") or "30"))
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
-
-_RAW_CORS = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").strip()
-_CORS_ORIGINS = [o.strip() for o in _RAW_CORS.split(",") if o.strip()]
-_CORS_ALLOW_CREDENTIALS = "*" not in _CORS_ORIGINS
+RATE_LIMIT_PER_MIN = config.RATE_LIMIT_PER_MIN
+FRONTEND_URL = config.FRONTEND_URL
+_CORS_ORIGINS = config.CORS_ORIGINS
 
 _RATE_LOCK = threading.Lock()
 _RATE_BUCKETS: dict[str, deque] = defaultdict(deque)
@@ -90,9 +87,9 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_CORS_ORIGINS,
-    allow_credentials=_CORS_ALLOW_CREDENTIALS,
+    allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Accept", "Origin"],
 )
 
 

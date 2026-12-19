@@ -22,10 +22,35 @@ SUPABASE_SECRET_KEY: str = (
 DATABASE_URL: str = os.getenv("DATABASE_URL", "").strip()
 
 FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:5173").strip().rstrip("/")
-_RAW_CORS: str = os.getenv(
-    "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
-).strip()
-CORS_ORIGINS: list[str] = [o.strip() for o in _RAW_CORS.split(",") if o.strip()]
+_DEFAULT_ALLOWED_ORIGINS: list[str] = [
+    "https://protocol-03.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+
+def _build_cors_origins() -> list[str]:
+    """Parse explicit allowed origins (no wildcards), strip trailing slashes, merge FRONTEND_URL."""
+    raw = os.getenv("CORS_ORIGINS", "").strip()
+    candidates: list[str] = []
+    if raw:
+        candidates.extend(raw.split(","))
+    if FRONTEND_URL:
+        candidates.append(FRONTEND_URL)
+    candidates.extend(_DEFAULT_ALLOWED_ORIGINS)
+
+    seen: set[str] = set()
+    origins: list[str] = []
+    for item in candidates:
+        cleaned = item.strip().rstrip("/")
+        if not cleaned or cleaned == "*" or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        origins.append(cleaned)
+    return origins
+
+
+CORS_ORIGINS: list[str] = _build_cors_origins()
 
 RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("RATE_LIMIT_PER_MIN", "30") or "30"))
 

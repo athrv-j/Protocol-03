@@ -92,12 +92,27 @@ def build_evidence_package(
             "provenance": "REFERENCE_EVIDENCE"
         })
 
-    # Check if message is non-financial or unrelated
+    # Check if message is genuinely non-suspicious / unrelated
+    scam_category = str(analysis_result.get("scam_category", "UNKNOWN")).upper()
+    is_non_financial_scam = scam_category in (
+        "DIGITAL_ARREST", "BANK_KYC", "PARCEL_DELIVERY", "UPI_PAYMENT",
+        "JOB_INTERNSHIP", "IMPERSONATION", "LOTTERY_REWARD", "PHISHING", "INVESTMENT"
+    ) and analysis_result.get("overall_risk") in ("high", "medium")
+
+    if is_non_financial_scam and scam_category != "INVESTMENT":
+        indicators.append({
+            "key": "scam_category_signal",
+            "label": f"Universal Scam Pattern: {scam_category.replace('_', ' ').title()}",
+            "detail": analysis_result.get("relevance_explanation") or f"Message matches {scam_category} fraud indicators.",
+            "status": "danger" if analysis_result.get("overall_risk") == "high" else "warning",
+            "provenance": "REFERENCE_EVIDENCE"
+        })
+
     is_unrelated = (
-        analysis_result.get("is_financial_related") is False
-        or analysis_result.get("content_type") == "unrelated"
-        or analysis_result.get("overall_risk") == "not_applicable"
-        or analysis_result.get("relevance_status") in ["unrelated_content", "gibberish_or_insufficient"]
+        not is_non_financial_scam
+        and analysis_result.get("content_type") == "unrelated"
+        and analysis_result.get("overall_risk") == "not_applicable"
+        and scam_category in ("UNKNOWN", "OTHER", "")
     )
 
     # Deduce Hero Status

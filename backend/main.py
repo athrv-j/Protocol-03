@@ -51,22 +51,43 @@ class TextAnalyzeRequest(BaseModel):
     text: str
     user_flagged_items: Optional[List[str]] = []
 
-def enrich_with_sebi_verification(gemini_result: dict, entities: dict):
-    """Enrich Trust Passport with deterministic SEBI registry ground-truth check."""
-    # If the message is non-financial, do not apply financial fraud verification
-    if (
-        gemini_result.get("is_financial_related") is False
-        or gemini_result.get("content_type") == "unrelated"
-        or gemini_result.get("overall_risk") == "not_applicable"
-        or gemini_result.get("relevance_status") in ["unrelated_content", "gibberish_or_insufficient"]
-    ):
+def _should_run_sebi_verification(gemini_result: dict, entities: dict, text: str = "") -> bool:
+    """Apply specialist SEBI registry checks conditionally (investment, registration claims, or regulatory impersonation)."""
+    category = str(gemini_result.get("scam_category", "")).upper()
+    if category == "INVESTMENT":
+        return True
+    if entities.get("sebi_reg_numbers"):
+        return True
+    lowered = (text or "").lower()
+    if any(kw in lowered for kw in ["sebi", "amfi", "arn-", "nse", "bse", "cdsl", "nsdl"]):
+        return True
+    claims = gemini_result.get("claims", [])
+    if any(c.get("type") in ("guaranteed_return", "regulator_approved") for c in claims):
+        return True
+    return False
+
+def enrich_with_sebi_verification(gemini_result: dict, entities: dict, text: str = ""):
+    """Enrich Trust Passport with deterministic SEBI registry ground-truth check when applicable."""
+    if "trust_passport" not in gemini_result:
+        gemini_result["trust_passport"] = {}
+
+    category = str(gemini_result.get("scam_category", "UNKNOWN")).upper()
+    is_unrelated = (
+        gemini_result.get("content_type") == "unrelated"
+        and gemini_result.get("overall_risk") == "not_applicable"
+        and category in ("UNKNOWN", "OTHER", "")
+    )
+    if is_unrelated:
         gemini_result["overall_risk"] = "not_applicable"
         gemini_result["risk_score"] = 0
         gemini_result["red_flags"] = []
-        if "trust_passport" not in gemini_result:
-            gemini_result["trust_passport"] = {}
         gemini_result["trust_passport"]["registration_status"] = "not_applicable"
         gemini_result["trust_passport"]["payment_id_risk"] = "not_applicable"
+        return
+
+    # Skip SEBI registry checks for non-investment scams (e.g. parcel, job, digital arrest, impersonation, lottery)
+    if not _should_run_sebi_verification(gemini_result, entities, text):
+        gemini_result["trust_passport"]["registration_status"] = "not_applicable"
         return
 
     sebi_info = verify_sebi_registry(
@@ -75,8 +96,6 @@ def enrich_with_sebi_verification(gemini_result: dict, entities: dict):
         domains=entities.get("urls", []),
         upi_ids=entities.get("upi_ids", [])
     )
-    if "trust_passport" not in gemini_result:
-        gemini_result["trust_passport"] = {}
 
     status = sebi_info.get("status", "not_applicable")
     gemini_result["trust_passport"]["registration_status"] = status
@@ -123,8 +142,8 @@ async def analyze_text(req: TextAnalyzeRequest):
         entities[key] = merged
     gemini_result["entities"] = entities
 
-    # Deterministic SEBI Registry verification
-    enrich_with_sebi_verification(gemini_result, entities)
+    # Deterministic SEBI Registry verification (conditional on investment/regulatory claims)
+    enrich_with_sebi_verification(gemini_result, entities, text=text)
 
     # Build Scam DNA graph
     graph_data = build_graph(entities=entities, current_case_id=result_id)
@@ -202,8 +221,8 @@ async def analyze_screenshot(
         entities[key] = list(set(entities.get(key, []) + regex_entities.get(key, [])))
     gemini_result["entities"] = entities
 
-    # Deterministic SEBI Registry verification
-    enrich_with_sebi_verification(gemini_result, entities)
+    # Deterministic SEBI Registry verification (conditional on investment/regulatory claims)
+    enrich_with_sebi_verification(gemini_result, entities, text=ocr_text)
 
     graph_data = build_graph(entities=entities, current_case_id=result_id)
     related_cases = graph_data.get("related_cases", [])
@@ -270,10 +289,9 @@ def get_result(result_id: str):
         related_cases=ev_related
     )
     if evidence_package and (
-        result.get("is_financial_related") is False
-        or result.get("content_type") == "unrelated"
-        or result.get("overall_risk") == "not_applicable"
-        or result.get("relevance_status") in ["unrelated_content", "gibberish_or_insufficient"]
+        result.get("content_type") == "unrelated"
+        and result.get("overall_risk") == "not_applicable"
+        and str(result.get("scam_category", "UNKNOWN")).upper() in ("UNKNOWN", "OTHER", "")
     ):
         evidence_package["hero_theme"] = "unrelated"
         evidence_package["hero_status"] = "NON-FINANCIAL / NO RISK"

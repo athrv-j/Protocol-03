@@ -1,10 +1,13 @@
 import os
+import time
 import uuid
 import hashlib
 import json
+import threading
 import urllib.request
 import urllib.parse
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException
+from collections import defaultdict, deque
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
@@ -12,25 +15,74 @@ from typing import Optional, List
 from dotenv import load_dotenv
 
 from database import init_db, save_analysis, get_analysis, save_community_report, get_community_report_count, verify_sebi_registry
+from ai_provider import AIProviderError
 from gemini_service import analyze_message, calculate_risk_iq
+from parallel_analysts import run_parallel_five_perspectives
+from verdict_engine import build_unified_verdict
+from threat_intel import (
+    build_threat_intel_report,
+    get_provider_availability,
+    redact_sensitive_text,
+)
+from family_shield import (
+    DEMO_FICTIONAL_SAFE_WORD,
+    EMERGENCY_VERIFICATION_STEPS,
+    FAMILY_SAFETY_TIPS,
+    build_family_safety_alert,
+    detect_family_impersonation_signals,
+)
 from graph_engine import build_graph, get_entity_subgraph
 from ocr_service import extract_text_from_image, extract_text_from_base64, pre_extract_entities
 from evidence_engine import build_evidence_package, compare_cases, ask_rakshak_evidence_bound
 
 load_dotenv()
 
+MAX_TEXT_LENGTH = 8000
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_TTS_LENGTH = 600
+RATE_LIMIT_PER_MIN = max(1, int(os.getenv("RATE_LIMIT_PER_MIN", "30") or "30"))
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+
+_RAW_CORS = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").strip()
+_CORS_ORIGINS = [o.strip() for o in _RAW_CORS.split(",") if o.strip()]
+_CORS_ALLOW_CREDENTIALS = "*" not in _CORS_ORIGINS
+
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, deque] = defaultdict(deque)
+
+
+def _check_rate_limit(request: Optional[Request], bucket_name: str = "default"):
+    """Lightweight per-IP sliding-window rate limiter (60s window)."""
+    if request is None:
+        return
+    ip = request.client.host if request.client else "unknown"
+    key = f"{bucket_name}:{ip}"
+    now = time.time()
+    cutoff = now - 60.0
+    with _RATE_LOCK:
+        dq = _RATE_BUCKETS[key]
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= RATE_LIMIT_PER_MIN:
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded. Please wait a minute and try again.",
+            )
+        dq.append(now)
+
+
 app = FastAPI(
     title="Rakshak API",
-    description="AI Financial Firewall — SANGYAN 2026",
-    version="1.0.0"
+    description="AI Financial Firewall & Universal Scam Defense",
+    version="1.5.0"
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=_CORS_ALLOW_CREDENTIALS,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 # Initialize DB on startup
@@ -43,7 +95,16 @@ async def startup_event():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "Rakshak API", "version": "1.0.0"}
+    availability = get_provider_availability()
+    return {
+        "status": "ok",
+        "service": "Rakshak API",
+        "version": "1.5.0",
+        "groq_configured": availability["groq_ai"] == "CONFIGURED",
+        "google_safe_browsing_configured": availability["google_safe_browsing"] == "CONFIGURED",
+        "virustotal_configured": availability["virustotal"] == "CONFIGURED",
+        "providers": availability,
+    }
 
 # ── Analyze: Text Input ───────────────────────────────────────────────────────
 
@@ -119,10 +180,72 @@ def enrich_with_sebi_verification(gemini_result: dict, entities: dict, text: str
             gemini_result["risk_score"] = min(gemini_result.get("risk_score", 100), 15)
             gemini_result["content_type"] = "educational"
 
+def _enrich_link_number_check(analysis_result: dict, entities: dict):
+    """Merge regex-extracted indicators and authoritative SEBI verification into five_perspectives.link_number_check."""
+    fp = analysis_result.get("five_perspectives")
+    if not isinstance(fp, dict):
+        return
+    lnc = fp.setdefault("link_number_check", {"indicators": [], "summary": ""})
+    indicators = lnc.setdefault("indicators", [])
+    existing_values = {str(item.get("value", "")).strip().lower() for item in indicators if isinstance(item, dict)}
+
+    type_map = [
+        ("upi_ids", "upi_id"),
+        ("phone_numbers", "phone"),
+        ("urls", "url"),
+        ("social_handles", "social_handle"),
+        ("sebi_reg_numbers", "sebi_reg"),
+    ]
+    for ent_key, ind_type in type_map:
+        for val in entities.get(ent_key, []):
+            norm = str(val).strip().lower()
+            if norm and norm not in existing_values:
+                indicators.append({
+                    "indicator_type": ind_type,
+                    "value": val,
+                    "suspicious_characteristics": [],
+                    "verification_status": "UNVERIFIED",
+                    "explanation": "Extracted from submitted message; no live external reputation or registry verification performed.",
+                })
+                existing_values.add(norm)
+
+    # Apply authoritative SEBI registry result if it ran
+    sebi_info = analysis_result.get("trust_passport", {}).get("sebi_registry_verification")
+    if isinstance(sebi_info, dict) and sebi_info.get("status") in ("verified", "mismatch", "not_found"):
+        reg_val = sebi_info.get("reg_number") or sebi_info.get("claimed_reg")
+        if reg_val:
+            sebi_status = sebi_info["status"]
+            mapped_status = "VERIFIED" if sebi_status == "verified" else "SUSPICIOUS"
+            reason = sebi_info.get("reason", "Checked against local SEBI Recognised Intermediaries registry.")
+            matched = False
+            for item in indicators:
+                if str(item.get("value", "")).strip().upper() == str(reg_val).strip().upper():
+                    item["verification_status"] = mapped_status
+                    item["explanation"] = f"{reason} (Authoritative local SEBI registry check.)"
+                    matched = True
+            if not matched:
+                indicators.append({
+                    "indicator_type": "sebi_reg",
+                    "value": reg_val,
+                    "suspicious_characteristics": [] if mapped_status == "VERIFIED" else [sebi_status],
+                    "verification_status": mapped_status,
+                    "explanation": f"{reason} (Authoritative local SEBI registry check.)",
+                })
+
+    if not lnc.get("summary"):
+        lnc["summary"] = (
+            f"{len(indicators)} indicator(s) extracted. Only authoritative registry checks can mark an indicator VERIFIED; "
+            "URLs are never visited."
+        )
+
+
 @app.post("/analyze/text")
-async def analyze_text(req: TextAnalyzeRequest):
+async def analyze_text(req: TextAnalyzeRequest, request: Request):
+    _check_rate_limit(request, "analyze_text")
     if not req.text or len(req.text.strip()) < 2:
         raise HTTPException(status_code=400, detail="Text too short.")
+    if len(req.text) > MAX_TEXT_LENGTH:
+        raise HTTPException(status_code=413, detail=f"Message too long (max {MAX_TEXT_LENGTH} characters).")
 
     result_id = str(uuid.uuid4())
     text = req.text.strip()
@@ -130,8 +253,14 @@ async def analyze_text(req: TextAnalyzeRequest):
     # Pre-extract entities via regex
     regex_entities = pre_extract_entities(text)
 
-    # Gemini deep analysis
-    gemini_result = analyze_message(text)
+    # AI provider deep analysis (Groq) — truthful error propagation, no silent fake fallback
+    try:
+        gemini_result = analyze_message(text)
+    except AIProviderError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        )
 
     # Merge regex + Gemini entities (Gemini wins, regex fills gaps)
     entities = gemini_result.get("entities", {})
@@ -144,6 +273,25 @@ async def analyze_text(req: TextAnalyzeRequest):
 
     # Deterministic SEBI Registry verification (conditional on investment/regulatory claims)
     enrich_with_sebi_verification(gemini_result, entities, text=text)
+
+    # Parallel Five-Perspective AI Analysis Engine (5 independent concurrent Groq analysts)
+    sebi_verif_pre = gemini_result.get("trust_passport", {}).get("sebi_registry_verification")
+    try:
+        parallel_output = await run_parallel_five_perspectives(
+            text=text,
+            extracted_entities=entities,
+            scam_category=gemini_result.get("scam_category", "UNKNOWN"),
+            sebi_verification=sebi_verif_pre,
+        )
+    except AIProviderError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        )
+    gemini_result["five_perspectives"] = parallel_output["five_perspectives"]
+    gemini_result["analysis_metadata"] = parallel_output["analysis_metadata"]
+    gemini_result["evidence_aggregation"] = parallel_output["evidence_aggregation"]
+    gemini_result["trusted_source_evidence"] = parallel_output["trusted_source_evidence"]
 
     # Build Scam DNA graph
     graph_data = build_graph(entities=entities, current_case_id=result_id)
@@ -163,13 +311,50 @@ async def analyze_text(req: TextAnalyzeRequest):
         related_cases=related_cases
     )
 
+    # Phase 5: URL threat intelligence & local-only phone/UPI format checks
+    threat_intel_report = build_threat_intel_report(entities).model_dump()
+    gemini_result["threat_intel"] = threat_intel_report
+
+    # Build unified evidence-based verdict (Phase 3 — zero extra Groq calls)
+    unified_verdict = build_unified_verdict(
+        analysis_result=gemini_result,
+        five_perspectives=parallel_output["five_perspectives"],
+        analysis_metadata=parallel_output["analysis_metadata"],
+        evidence_aggregation=parallel_output["evidence_aggregation"],
+        trusted_source_evidence=parallel_output["trusted_source_evidence"],
+        sebi_verification=sebi_verif,
+        entities=entities,
+        related_cases=related_cases,
+        threat_intel=threat_intel_report,
+    )
+    gemini_result["unified_verdict"] = unified_verdict
+    # Keep single authoritative risk score and resolved category consistent across all consumers
+    gemini_result["risk_score"] = unified_verdict["risk_score"]
+    gemini_result["scam_category"] = unified_verdict["detected_category"]
+
+    # Deterministic Family Shield impersonation signals & sanitized alert (zero extra AI calls, no DB leak)
+    family_signals = detect_family_impersonation_signals(text)
+    family_alert = build_family_safety_alert(
+        verdict=unified_verdict["verdict"],
+        detected_category=unified_verdict["detected_category"],
+        impersonation_risk=family_signals["impersonation_risk"],
+        short_summary=unified_verdict["short_summary"],
+        result_id=result_id,
+    )
+
     # Risk IQ score (if user flagged some items)
     risk_iq_data = None
     if req.user_flagged_items:
-        risk_iq_data = calculate_risk_iq(
-            actual_flags=gemini_result.get("red_flags", []),
-            user_flags=req.user_flagged_items
-        )
+        try:
+            risk_iq_data = calculate_risk_iq(
+                actual_flags=gemini_result.get("red_flags", []),
+                user_flags=req.user_flagged_items
+            )
+        except AIProviderError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=str(exc),
+            )
 
     # Save to DB (include evidence_package)
     save_analysis(result_id, {
@@ -184,6 +369,14 @@ async def analyze_text(req: TextAnalyzeRequest):
         "result_id": result_id,
         "share_url": f"/result/{result_id}",
         "analysis": gemini_result,
+        "unified_verdict": unified_verdict,
+        "five_perspectives": gemini_result.get("five_perspectives"),
+        "analysis_metadata": gemini_result.get("analysis_metadata"),
+        "evidence_aggregation": gemini_result.get("evidence_aggregation"),
+        "trusted_source_evidence": gemini_result.get("trusted_source_evidence"),
+        "threat_intel": gemini_result.get("threat_intel"),
+        "family_impersonation": family_signals,
+        "family_safety_alert": family_alert,
         "evidence_package": evidence_package,
         "related_cases": related_cases,
         "graph": graph_data,
@@ -194,13 +387,17 @@ async def analyze_text(req: TextAnalyzeRequest):
 
 @app.post("/analyze/screenshot")
 async def analyze_screenshot(
+    request: Request,
     file: UploadFile = File(...),
     user_flagged_items: str = Form(default="[]")
 ):
-    if not file.content_type.startswith("image/"):
+    _check_rate_limit(request, "analyze_screenshot")
+    if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Only image files are accepted.")
 
-    image_bytes = await file.read()
+    image_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(image_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded image exceeds the 5 MB safety limit.")
 
     # OCR extraction
     ocr_text = extract_text_from_image(image_bytes)
@@ -210,11 +407,22 @@ async def analyze_screenshot(
             detail="Could not extract text from image. Please paste the message text instead."
         )
 
-    user_flags = json.loads(user_flagged_items) if user_flagged_items else []
+    try:
+        user_flags = json.loads(user_flagged_items) if user_flagged_items else []
+        if not isinstance(user_flags, list):
+            raise ValueError("must be list")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user_flagged_items JSON format.")
 
     result_id = str(uuid.uuid4())
     regex_entities = pre_extract_entities(ocr_text)
-    gemini_result = analyze_message(ocr_text)
+    try:
+        gemini_result = analyze_message(ocr_text)
+    except AIProviderError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        )
 
     entities = gemini_result.get("entities", {})
     for key in ["upi_ids", "phone_numbers", "urls", "social_handles"]:
@@ -223,6 +431,26 @@ async def analyze_screenshot(
 
     # Deterministic SEBI Registry verification (conditional on investment/regulatory claims)
     enrich_with_sebi_verification(gemini_result, entities, text=ocr_text)
+
+    # Parallel Five-Perspective AI Analysis Engine (5 independent concurrent Groq analysts)
+    sebi_verif_pre = gemini_result.get("trust_passport", {}).get("sebi_registry_verification")
+    try:
+        parallel_output = await run_parallel_five_perspectives(
+            text=ocr_text,
+            extracted_entities=entities,
+            scam_category=gemini_result.get("scam_category", "UNKNOWN"),
+            input_type="screenshot_ocr",
+            sebi_verification=sebi_verif_pre,
+        )
+    except AIProviderError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        )
+    gemini_result["five_perspectives"] = parallel_output["five_perspectives"]
+    gemini_result["analysis_metadata"] = parallel_output["analysis_metadata"]
+    gemini_result["evidence_aggregation"] = parallel_output["evidence_aggregation"]
+    gemini_result["trusted_source_evidence"] = parallel_output["trusted_source_evidence"]
 
     graph_data = build_graph(entities=entities, current_case_id=result_id)
     related_cases = graph_data.get("related_cases", [])
@@ -239,12 +467,49 @@ async def analyze_screenshot(
         related_cases=related_cases
     )
 
+    # Phase 5: URL threat intelligence & local-only phone/UPI format checks
+    threat_intel_report = build_threat_intel_report(entities).model_dump()
+    gemini_result["threat_intel"] = threat_intel_report
+
+    # Build unified evidence-based verdict (Phase 3 — zero extra Groq calls)
+    unified_verdict = build_unified_verdict(
+        analysis_result=gemini_result,
+        five_perspectives=parallel_output["five_perspectives"],
+        analysis_metadata=parallel_output["analysis_metadata"],
+        evidence_aggregation=parallel_output["evidence_aggregation"],
+        trusted_source_evidence=parallel_output["trusted_source_evidence"],
+        sebi_verification=sebi_verif,
+        entities=entities,
+        related_cases=related_cases,
+        threat_intel=threat_intel_report,
+    )
+    gemini_result["unified_verdict"] = unified_verdict
+    # Keep single authoritative risk score and resolved category consistent across all consumers
+    gemini_result["risk_score"] = unified_verdict["risk_score"]
+    gemini_result["scam_category"] = unified_verdict["detected_category"]
+
+    # Deterministic Family Shield impersonation signals & sanitized alert (zero extra AI calls)
+    family_signals = detect_family_impersonation_signals(ocr_text)
+    family_alert = build_family_safety_alert(
+        verdict=unified_verdict["verdict"],
+        detected_category=unified_verdict["detected_category"],
+        impersonation_risk=family_signals["impersonation_risk"],
+        short_summary=unified_verdict["short_summary"],
+        result_id=result_id,
+    )
+
     risk_iq_data = None
     if user_flags:
-        risk_iq_data = calculate_risk_iq(
-            actual_flags=gemini_result.get("red_flags", []),
-            user_flags=user_flags
-        )
+        try:
+            risk_iq_data = calculate_risk_iq(
+                actual_flags=gemini_result.get("red_flags", []),
+                user_flags=user_flags
+            )
+        except AIProviderError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=str(exc),
+            )
 
     save_analysis(result_id, {
         "input_text": ocr_text,
@@ -259,6 +524,14 @@ async def analyze_screenshot(
         "ocr_text": ocr_text,
         "share_url": f"/result/{result_id}",
         "analysis": gemini_result,
+        "unified_verdict": unified_verdict,
+        "five_perspectives": gemini_result.get("five_perspectives"),
+        "analysis_metadata": gemini_result.get("analysis_metadata"),
+        "evidence_aggregation": gemini_result.get("evidence_aggregation"),
+        "trusted_source_evidence": gemini_result.get("trusted_source_evidence"),
+        "threat_intel": gemini_result.get("threat_intel"),
+        "family_impersonation": family_signals,
+        "family_safety_alert": family_alert,
         "evidence_package": evidence_package,
         "related_cases": related_cases,
         "graph": graph_data,
@@ -298,6 +571,12 @@ def get_result(result_id: str):
     return {
         "result_id": result_id,
         "analysis": result,
+        "unified_verdict": result.get("unified_verdict"),
+        "five_perspectives": result.get("five_perspectives"),
+        "analysis_metadata": result.get("analysis_metadata"),
+        "evidence_aggregation": result.get("evidence_aggregation"),
+        "trusted_source_evidence": result.get("trusted_source_evidence"),
+        "threat_intel": result.get("threat_intel"),
         "evidence_package": evidence_package,
         "graph": graph_data,
     }
@@ -322,8 +601,13 @@ class RiskIQRequest(BaseModel):
 
 @app.post("/risk-iq")
 def risk_iq(req: RiskIQRequest):
-    result = calculate_risk_iq(req.actual_flags, req.user_flags)
-    return result
+    try:
+        return calculate_risk_iq(req.actual_flags, req.user_flags)
+    except AIProviderError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        )
 
 # ── Whisper Network (Community Reports) ───────────────────────────────────────
 
@@ -365,7 +649,7 @@ def get_share_info(result_id: str):
         f"I used Rakshak to check a suspicious investment message.\n"
         f"Risk Level: {risk.upper()}\n"
         f"{summary}\n\n"
-        f"Check it yourself: http://localhost:5173/result/{result_id}\n"
+        f"Check it yourself: {FRONTEND_URL}/result/{result_id}\n"
         f"Stay safe from financial scams!"
     )
     encoded_wa = urllib.parse.quote(whatsapp_text)
@@ -375,6 +659,23 @@ def get_share_info(result_id: str):
         "risk": risk,
         "whatsapp_url": whatsapp_url,
         "share_text": whatsapp_text
+    }
+
+# ── Family Shield Overview (No secrets stored or collected) ──────────────────
+
+@app.get("/family-shield/overview")
+def family_shield_overview():
+    """Return fictional demo metadata, emergency verification steps, and family safety tips."""
+    return {
+        "demo_phrase_label": "Fictional Demonstration Phrase",
+        "demo_phrase_hint": "Use only the fictional demo phrase shown in the UI — never enter real family secrets.",
+        "emergency_verification_steps": EMERGENCY_VERIFICATION_STEPS,
+        "family_safety_tips": FAMILY_SAFETY_TIPS,
+        "identity_disclaimer": (
+            "AI cannot authenticate a person's identity. A matching phrase alone is not sufficient proof of identity."
+        ),
+        "stores_secrets": False,
+        "sends_safewords_to_ai": False,
     }
 
 # ── Authoritative Data & Ontology Endpoints ─────────────────────────────────
@@ -403,7 +704,14 @@ def get_documented_cases():
     path = os.path.join(os.path.dirname(__file__), "data", "cases", "documented_cases.json")
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            cases = json.load(f)
+        if isinstance(cases, list):
+            return [
+                {**c, "is_demo_reference": True, "data_origin": "DEMO_SEED_REFERENCE"}
+                if isinstance(c, dict) else c
+                for c in cases
+            ]
+        return cases
     return {"error": "Cases not found"}
 
 @app.get("/data/hard-negatives")
@@ -454,7 +762,14 @@ def get_demo_cases():
     path = os.path.join(os.path.dirname(__file__), "data", "cases", "demo_cases.json")
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            cases = json.load(f)
+        if isinstance(cases, list):
+            return [
+                {**c, "is_demo_reference": True, "data_origin": "DEMO_SEED_REFERENCE"}
+                if isinstance(c, dict) else c
+                for c in cases
+            ]
+        return cases
     return []
 
 # ── Multi-Lingual Regional Voice TTS (Speech Synthesis for Bharat) ────────────
@@ -494,11 +809,14 @@ def _chunk_speech_text(text: str, max_len: int = 120) -> list[str]:
     return [c for c in chunks if c.strip()]
 
 @app.get("/tts")
-def stream_tts(lang: str = "hi", text: str = ""):
+def stream_tts(request: Request, lang: str = "hi", text: str = ""):
     """Stream authentic regional voice audio for Indian languages (Marathi, Telugu, Tamil, Gujarati, Bengali, Punjabi, Hindi, English)."""
+    _check_rate_limit(request, "tts")
     clean_text = text.strip()
     if not clean_text:
         raise HTTPException(status_code=400, detail="Text required.")
+    if len(clean_text) > MAX_TTS_LENGTH:
+        clean_text = clean_text[:MAX_TTS_LENGTH]
     
     clean_lang = lang.split("-")[0].lower()
     # Normalize regional language codes supported by Google TTS
@@ -532,7 +850,8 @@ def stream_tts(lang: str = "hi", text: str = ""):
             _TTS_CACHE[cache_key] = result_bytes
         return Response(content=result_bytes, media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"TTS error: {str(e)}")
+        safe_msg = redact_sensitive_text(type(e).__name__)
+        raise HTTPException(status_code=500, detail=f"TTS service temporarily unavailable ({safe_msg}).")
 
 
 if __name__ == "__main__":

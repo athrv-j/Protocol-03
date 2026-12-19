@@ -12,24 +12,7 @@ except ImportError:
     TESSERACT_AVAILABLE = False
 
 def extract_text_from_image(image_bytes: bytes) -> str:
-    """Extract text from image using Gemini Vision, Tesseract OCR, or graceful demo fallback."""
-    # 1. Try Gemini Vision (Best accuracy for multilingual / chat screenshots)
-    try:
-        import google.generativeai as genai
-        api_key = os.getenv("GEMINI_API_KEY", "")
-        if api_key and api_key != "YOUR_API_KEY_HERE":
-            image = Image.open(io.BytesIO(image_bytes))
-            model = genai.GenerativeModel("gemini-1.5-flash")
-            response = model.generate_content([
-                image,
-                "Extract all text verbatim from this screenshot. Include all phone numbers, UPI IDs, URLs, Telegram/WhatsApp handles, and text in English and Hindi. Return ONLY the extracted text, no extra commentary."
-            ])
-            if response and response.text and len(response.text.strip()) > 5:
-                return response.text.strip()
-    except Exception as e:
-        print(f"[Gemini Vision OCR] Error or key not set: {e}")
-
-    # 2. Try Tesseract OCR
+    """Extract text from image using Tesseract OCR."""
     if TESSERACT_AVAILABLE:
         try:
             image = Image.open(io.BytesIO(image_bytes))
@@ -41,8 +24,7 @@ def extract_text_from_image(image_bytes: bytes) -> str:
         except Exception as e:
             print(f"[Tesseract OCR] Error: {e}")
 
-    # 3. Graceful fallback for demo/testing so flow never crashes
-    return "URGENT: Guaranteed 250% return in 7 days! Transfer ₹5,000 to abcinvest@xyz or pay via quickprofit@paytm. Call +919876543210. Join official VIP Telegram @ABCInvestOfficial. SEBI Reg: SEBI-FAKE-001. Today only offer!"
+    return ""
 
 def extract_text_from_base64(b64_string: str) -> str:
     """Decode base64 image and run OCR."""

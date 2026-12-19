@@ -324,7 +324,7 @@ def build_evidence_package(
     investigator_metadata = {
         "raw_text_length": len(text),
         "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
-        "extraction_method": "Multi-tier Regex + Gemini 1.5 Flash AST",
+        "extraction_method": "Multi-tier Regex + Groq Structured Analysis",
         "provenance_breakdown": {
             "verified_registry": 1 if reg_status != "not_applicable" else 0,
             "user_provided_iocs": len(entities.get("upi_ids", [])) + len(entities.get("phone_numbers", [])) + len(entities.get("urls", [])),

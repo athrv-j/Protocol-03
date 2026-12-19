@@ -2,7 +2,11 @@ import sqlite3
 import json
 import os
 
-DB_PATH = "rakshak.db"
+_DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rakshak.db")
+DB_PATH = os.getenv("DB_PATH", "").strip() or _DEFAULT_DB_PATH
+_DB_DIR = os.path.dirname(os.path.abspath(DB_PATH))
+if _DB_DIR and not os.path.exists(_DB_DIR):
+    os.makedirs(_DB_DIR, exist_ok=True)
 
 DEMO_CASES = [
     {

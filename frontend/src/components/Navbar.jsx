@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { Shield, Network, Home, GitCompare, Menu, X } from 'lucide-react'
+import { Shield, Network, Home, GitCompare, Users, Menu, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'framer-motion'
 import LanguageSelector from './LanguageSelector'
 import { useLanguage } from '../context/LanguageContext'
@@ -20,6 +20,7 @@ export default function Navbar() {
     { to: '/analyze', icon: Shield, label: t('nav_check') },
     { to: '/graph', icon: Network, label: t('nav_graph') },
     { to: '/compare', icon: GitCompare, label: 'Compare' },
+    { to: '/family-shield', icon: Users, label: 'Family Shield' },
   ]
 
   return (
@@ -47,15 +48,15 @@ export default function Navbar() {
         {/* Desktop nav */}
         <div className="hidden md:flex items-center gap-2 text-sm font-medium">
           {navLinks.map(({ to, icon: Icon, label }) => (
-            <Link key={to} to={to} className={`flex items-center gap-1.5 transition-all ${active(to)}`}>
-              <Icon className="w-4 h-4" /> {label}
+            <Link key={to} to={to} className={`flex items-center gap-1.5 whitespace-nowrap transition-all ${active(to)}`}>
+              <Icon className="w-4 h-4 flex-shrink-0" /> {label}
             </Link>
           ))}
 
           {/* Emergency 1930 Hotline Badge */}
           <a
             href="tel:1930"
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-bold transition-all shadow-xs hover:scale-105 ml-1"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-bold whitespace-nowrap transition-all shadow-xs hover:scale-105 ml-1"
             title="National Cybercrime Reporting Portal - Golden Hour Rapid Action"
           >
             <span className="w-2 h-2 rounded-full bg-red-500 animate-ping inline-block" />

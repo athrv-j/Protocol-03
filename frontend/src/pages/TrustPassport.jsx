@@ -12,6 +12,7 @@ import {
 import ScamDNAGraph from '../components/ScamDNAGraph'
 import ScamDNAGraph3D from '../components/ScamDNAGraph3D'
 import TrustPassportCard from '../components/TrustPassport'
+import UnifiedVerdictPanel from '../components/UnifiedVerdictPanel'
 import { useLanguage, LANGUAGES, TRANSLATE_DYNAMIC } from '../context/LanguageContext'
 import toast from 'react-hot-toast'
 
@@ -231,13 +232,13 @@ export default function TrustPassport() {
     }
 
     const targetLang = forcedLang || voiceLang || lang || 'hi'
+    const cat = String(data?.analysis?.scam_category || 'UNKNOWN').toUpperCase()
     const isUnrelated = data?.evidence_package?.hero_theme === 'unrelated'
-      || data?.analysis?.content_type === 'unrelated'
-      || data?.analysis?.overall_risk === 'not_applicable'
-      || data?.analysis?.is_financial_related === false
-      || data?.analysis?.relevance_status === 'unrelated_content'
-    const isDanger = !isUnrelated && data?.evidence_package?.hero_theme === 'danger'
-    const isSafe = !isUnrelated && data?.evidence_package?.hero_theme === 'safe'
+      || (data?.analysis?.content_type === 'unrelated'
+        && data?.analysis?.overall_risk === 'not_applicable'
+        && ['UNKNOWN', 'OTHER', ''].includes(cat))
+    const isDanger = !isUnrelated && (data?.unified_verdict?.verdict === 'SCAM' || data?.evidence_package?.hero_theme === 'danger')
+    const isSafe = !isUnrelated && (data?.unified_verdict?.verdict === 'LOOKS_SAFE' || data?.evidence_package?.hero_theme === 'safe')
     const verdictKey = isUnrelated ? 'unrelated' : isDanger ? 'danger' : isSafe ? 'safe' : 'warning'
 
     const scriptPack = REGIONAL_SPEECH_SCRIPTS[targetLang] || REGIONAL_SPEECH_SCRIPTS['hi'] || REGIONAL_SPEECH_SCRIPTS['en']
@@ -280,6 +281,43 @@ export default function TrustPassport() {
       })
   }
 
+  const handleSpeakCustomText = (speechText, targetLang = 'hi') => {
+    if (!speechText) return
+    if (isSpeaking || audioLoading) {
+      if (audioRef.current) {
+        audioRef.current.pause()
+        audioRef.current.currentTime = 0
+      }
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel()
+      setIsSpeaking(false)
+      setAudioLoading(false)
+      return
+    }
+    setAudioLoading(true)
+    setIsSpeaking(true)
+    const audioUrl = `${API}/tts?lang=${targetLang}&text=${encodeURIComponent(speechText)}`
+    fetch(audioUrl)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const blob = await res.blob()
+        const blobUrl = URL.createObjectURL(blob)
+        const audio = new Audio(blobUrl)
+        audioRef.current = audio
+        audio.onended = () => {
+          setIsSpeaking(false)
+          setAudioLoading(false)
+          URL.revokeObjectURL(blobUrl)
+        }
+        audio.onerror = () => {
+          URL.revokeObjectURL(blobUrl)
+          fallbackToSpeechSynthesis(speechText, targetLang)
+        }
+        await audio.play()
+        setAudioLoading(false)
+      })
+      .catch(() => fallbackToSpeechSynthesis(speechText, targetLang))
+  }
+
   const handleAskRakshak = async () => {
     if (!askQuestion.trim() || askQuestion.length < 3) return
     setAskLoading(true)
@@ -315,19 +353,21 @@ export default function TrustPassport() {
   )
 
   const analysis = data.analysis || {}
+  const unifiedVerdict = data.unified_verdict || analysis.unified_verdict
+  const finalRiskScore = unifiedVerdict?.risk_score ?? analysis.risk_score
   const evidence = data.evidence_package || {}
   const graph = data.graph
   const relatedCases = data.related_cases || analysis.related_cases || []
 
   // Evidence-first hero
+  const scamCategory = String(analysis.scam_category || 'UNKNOWN').toUpperCase()
   const isUnrelated = evidence.hero_theme === 'unrelated'
-    || analysis.content_type === 'unrelated'
-    || analysis.overall_risk === 'not_applicable'
-    || analysis.is_financial_related === false
-    || analysis.relevance_status === 'unrelated_content'
+    || (analysis.content_type === 'unrelated'
+      && analysis.overall_risk === 'not_applicable'
+      && ['UNKNOWN', 'OTHER', ''].includes(scamCategory))
   const heroTheme = HERO_THEMES[evidence.hero_theme] || (isUnrelated ? HERO_THEMES.unrelated : HERO_THEMES.neutral)
-  const isDanger = !isUnrelated && evidence.hero_theme === 'danger'
-  const isSafe = !isUnrelated && evidence.hero_theme === 'safe'
+  const isDanger = !isUnrelated && (data.unified_verdict?.verdict === 'SCAM' || evidence.hero_theme === 'danger')
+  const isSafe = !isUnrelated && (data.unified_verdict?.verdict === 'LOOKS_SAFE' || evidence.hero_theme === 'safe')
   
   const indicators = evidence.indicators || []
   const whyThisWarning = evidence.why_this_warning || []
@@ -381,6 +421,18 @@ export default function TrustPassport() {
           </div>
         </div>
 
+        {/* ═══════════════ PHASE 3: UNIFIED VERDICT & FIVE PERSPECTIVES ═══════════════ */}
+        <UnifiedVerdictPanel
+          unifiedVerdict={data.unified_verdict || analysis.unified_verdict}
+          fivePerspectives={data.five_perspectives || analysis.five_perspectives}
+          analysisMetadata={data.analysis_metadata || analysis.analysis_metadata}
+          trustedSourceEvidence={data.trusted_source_evidence || analysis.trusted_source_evidence}
+          threatIntel={data.threat_intel || analysis.threat_intel}
+          onSpeakHindi={handleSpeakCustomText}
+          isSpeaking={isSpeaking}
+          audioLoading={audioLoading}
+        />
+
         {/* ═══════════════ UNMISTAKABLE HUMAN VERDICT BANNER ═══════════════ */}
         <motion.div
           initial={{ opacity: 0, scale: 0.98 }}
@@ -422,9 +474,9 @@ export default function TrustPassport() {
                      : isUnrelated ? t('risk_low') 
                      : t('risk_medium')}
                   </span>
-                  {analysis.risk_score !== undefined && !isUnrelated && (
+                  {finalRiskScore !== undefined && !isUnrelated && (
                     <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-md bg-white border border-slate-300 text-slate-700 shadow-2xs">
-                      Risk Score: {analysis.risk_score}/100
+                      Risk Score: {finalRiskScore}/100
                     </span>
                   )}
                 </div>

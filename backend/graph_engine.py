@@ -22,6 +22,8 @@ def build_graph(entities: dict = None, current_case_id: str = None):
             risk=case["risk"],
             description=case["description"],
             reported_count=case["reported_count"],
+            is_demo_reference=True,
+            data_origin="DEMO_SEED_REFERENCE",
         )
 
     # --- Add entity nodes for seeded cases ---
@@ -112,6 +114,8 @@ def build_graph(entities: dict = None, current_case_id: str = None):
                                     "reported_count": matched_case["reported_count"],
                                     "shared_entity": G.nodes[ent_node]["label"],
                                     "shared_entity_type": G.nodes[ent_node]["type"],
+                                    "is_demo_reference": True,
+                                    "data_origin": "DEMO_SEED_REFERENCE",
                                 })
                         except StopIteration:
                             pass
@@ -128,6 +132,8 @@ def build_graph(entities: dict = None, current_case_id: str = None):
             "risk": attrs.get("risk", "unknown"),
             "description": attrs.get("description", ""),
             "reported_count": attrs.get("reported_count", 0),
+            "is_demo_reference": attrs.get("is_demo_reference", False),
+            "data_origin": attrs.get("data_origin", "USER_SUBMITTED"),
         })
 
     for u, v, attrs in G.edges(data=True):

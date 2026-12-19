@@ -8,6 +8,7 @@ import TrustPassport from './pages/TrustPassport'
 import FullGraph from './pages/FullGraph'
 import SharedResult from './pages/SharedResult'
 import CompareCases from './pages/CompareCases'
+import FamilyShield from './pages/FamilyShield'
 import NotFound from './pages/NotFound'
 import Navbar from './components/Navbar'
 import ErrorBoundary from './components/ErrorBoundary'
@@ -37,6 +38,7 @@ function AnimatedRoutes() {
           <Route path="/result/:id"    element={<TrustPassport />} />
           <Route path="/graph"         element={<FullGraph />} />
           <Route path="/compare"       element={<CompareCases />} />
+          <Route path="/family-shield" element={<FamilyShield />} />
           <Route path="/shared/:id"    element={<SharedResult />} />
           <Route path="*"             element={<NotFound />} />
         </Routes>

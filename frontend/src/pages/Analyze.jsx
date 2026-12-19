@@ -266,7 +266,11 @@ export default function Analyze() {
     } catch (err) {
       setLoading(false)
       setCurrentStage(0)
-      const detail = err.response?.data?.detail || 'Analysis failed. Please try again.'
+      const rawDetail = err.response?.data?.detail
+      const detail =
+        typeof rawDetail === 'string'
+          ? rawDetail
+          : rawDetail?.message || 'Analysis failed. Please try again.'
       toast.error(detail)
     }
   }

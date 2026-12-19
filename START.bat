@@ -5,10 +5,10 @@ echo    SANGYAN 2026
 echo =================================
 echo.
 echo Starting Backend (FastAPI)...
-start "Rakshak Backend" cmd /k "cd /d e:\RAKSHAK\backend && python main.py"
+start "Rakshak Backend" cmd /k "cd /d "%~dp0backend" && "%~dp0backend\venv\Scripts\python.exe" main.py"
 timeout /t 3 >nul
 echo Starting Frontend (React)...
-start "Rakshak Frontend" cmd /k "cd /d e:\RAKSHAK\frontend && npm run dev"
+start "Rakshak Frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev"
 echo.
 echo Both servers starting...
 echo Backend:  http://localhost:8000

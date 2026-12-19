@@ -1,15 +1,13 @@
 import { useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { Shield, Network, Home, GitCompare, Users, Menu, X, User, LogOut, LogIn } from 'lucide-react'
+import { Shield, Network, Home, GitCompare, Users, Menu, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'framer-motion'
 import LanguageSelector from './LanguageSelector'
 import { useLanguage } from '../context/LanguageContext'
-import { useAuth } from '../context/AuthContext'
 
 export default function Navbar() {
   const loc = useLocation()
   const { t } = useLanguage()
-  const { isAuthenticated, profile, signOut } = useAuth()
   const [mobileOpen, setMobileOpen] = useState(false)
 
   const active = (path) =>
@@ -22,7 +20,7 @@ export default function Navbar() {
     { to: '/analyze', icon: Shield, label: t('nav_check') },
     { to: '/graph', icon: Network, label: t('nav_graph') },
     { to: '/compare', icon: GitCompare, label: 'Compare' },
-    ...(isAuthenticated ? [{ to: '/family-shield', icon: Users, label: 'Family Shield' }] : []),
+    { to: '/family-shield', icon: Users, label: 'Family Shield' },
   ]
 
   return (
@@ -69,40 +67,12 @@ export default function Navbar() {
 
           <LanguageSelector variant="navbar" />
 
-          {isAuthenticated ? (
-            <>
-              <Link
-                to="/profile"
-                className={`flex items-center gap-1.5 whitespace-nowrap transition-all ${active('/profile')}`}
-                title="Profile & My History"
-              >
-                <User className="w-4 h-4 flex-shrink-0" />
-                <span className="max-w-[90px] truncate">{profile?.username ? `@${profile.username}` : 'Account'}</span>
-              </Link>
-              <button
-                onClick={() => signOut()}
-                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-red-50 hover:border-red-200 hover:text-red-700 text-slate-600 text-xs font-bold cursor-pointer transition-all"
-                title="Sign out"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-              </button>
-            </>
-          ) : (
-            <div className="flex items-center gap-1.5">
-              <Link
-                to="/login"
-                className="flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-all"
-              >
-                <LogIn className="w-3.5 h-3.5" /> Login
-              </Link>
-              <Link
-                to="/register"
-                className="px-3 py-1.5 bg-gradient-to-r from-orange-600 to-amber-600 text-white rounded-xl text-xs font-bold transition-all shadow-sm"
-              >
-                Register
-              </Link>
-            </div>
-          )}
+          <Link
+            to="/analyze"
+            className="px-4 py-2 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 text-white rounded-xl text-xs font-bold transition-all hover:scale-105 active:scale-95 shadow-md shadow-orange-500/20 border border-orange-500/30"
+          >
+            {t('nav_check_btn')}
+          </Link>
         </div>
 
         {/* Mobile: language + hamburger */}
@@ -149,40 +119,14 @@ export default function Navbar() {
                   <Icon className="w-4 h-4" /> {label}
                 </Link>
               ))}
-              {isAuthenticated ? (
-                <>
-                  <Link
-                    to="/profile"
-                    onClick={() => setMobileOpen(false)}
-                    className="flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50"
-                  >
-                    <User className="w-4 h-4" /> Profile &amp; My History
-                  </Link>
-                  <button
-                    onClick={() => { setMobileOpen(false); signOut() }}
-                    className="flex items-center gap-3 w-full px-3 py-2.5 rounded-xl text-sm font-medium text-red-600 hover:bg-red-50 cursor-pointer"
-                  >
-                    <LogOut className="w-4 h-4" /> Sign Out
-                  </button>
-                </>
-              ) : (
-                <div className="flex gap-2 pt-2">
-                  <Link
-                    to="/login"
-                    onClick={() => setMobileOpen(false)}
-                    className="flex-1 text-center py-2.5 rounded-xl border border-slate-300 text-slate-700 font-semibold text-sm"
-                  >
-                    Login
-                  </Link>
-                  <Link
-                    to="/register"
-                    onClick={() => setMobileOpen(false)}
-                    className="flex-1 text-center py-2.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl font-semibold text-sm"
-                  >
-                    Register
-                  </Link>
-                </div>
-              )}
+              <Link
+                to="/analyze"
+                onClick={() => setMobileOpen(false)}
+                className="flex items-center justify-center gap-2 mt-2 w-full py-2.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl font-semibold text-sm transition-all shadow-md shadow-orange-600/20"
+              >
+                <Shield className="w-4 h-4" />
+                {t('nav_check_btn')}
+              </Link>
             </div>
           </motion.div>
         )}
@@ -190,4 +134,3 @@ export default function Navbar() {
     </nav>
   )
 }
-

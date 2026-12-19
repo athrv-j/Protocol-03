@@ -9,7 +9,7 @@ export default function SharedResult() {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    api.get(`/shared/${encodeURIComponent(id)}`)
+    api.get(`/result/${encodeURIComponent(id)}`)
       .then(r => { setData(r.data); setLoading(false) })
       .catch(() => setLoading(false))
   }, [id])
@@ -21,7 +21,7 @@ export default function SharedResult() {
   )
   if (!data) return (
     <div className="min-h-screen flex items-center justify-center text-stone-500 bg-[#faf8f5]">
-      Shared report not found or link revoked.
+      Shared report not found.
     </div>
   )
   return <TrustPassport sharedData={data} />

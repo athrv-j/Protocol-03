@@ -3,7 +3,6 @@ import { Link } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import toast from 'react-hot-toast'
 import { api } from '../lib/api'
-import FamilyGroupPanel from '../components/FamilyGroupPanel'
 import {
   Users,
   ShieldAlert,
@@ -157,9 +156,6 @@ export default function FamilyShield() {
             </span>
           </div>
         </motion.div>
-
-        {/* ── Multi-User Family Protection Groups, Invites & Shared History ── */}
-        <FamilyGroupPanel />
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* ── Fictional Safe-Word Demonstration (100% Client-Side) ──────── */}

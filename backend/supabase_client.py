@@ -1,13 +1,9 @@
-"""Supabase PostgREST & Auth Admin Client Wrapper (Phase 7B).
+"""Supabase PostgREST Server Client Wrapper.
 
-Design guarantees:
-- User-scoped operations send `apikey: SUPABASE_PUBLISHABLE_KEY` +
-  `Authorization: Bearer <user_jwt>` so PostgreSQL Row Level Security (RLS)
-  is strictly enforced on every query.
-- Server-only admin client sends `SUPABASE_SECRET_KEY` and is reserved ONLY
-  for trusted administrative tasks (e.g., Auth inviteUserByEmail for new users,
-  email lookup, aggregate counts, legacy unowned reads, and migration).
-- Never logs keys or access tokens.
+FastAPI acts as the single controlled interface to Supabase PostgreSQL:
+- Privileged server-only access (`SUPABASE_SECRET_KEY`) stays exclusively in FastAPI.
+- Never exposed to frontend code or browser bundles.
+- Never logs keys or credentials.
 """
 from __future__ import annotations
 
@@ -30,7 +26,7 @@ class SupabaseError(Exception):
 
 
 class PostgRESTClient:
-    """Thin PostgREST HTTP client preserving RLS for user JWTs."""
+    """Thin PostgREST HTTP client for server-side Supabase PostgreSQL access."""
 
     def __init__(
         self,
@@ -40,7 +36,6 @@ class PostgRESTClient:
         timeout: float = 15.0,
     ):
         self.rest_url = f"{base_url.rstrip('/')}/rest/v1"
-        self.auth_url = f"{base_url.rstrip('/')}/auth/v1"
         self._headers = {
             "apikey": api_key,
             "Authorization": f"Bearer {bearer_token}",
@@ -67,7 +62,6 @@ class PostgRESTClient:
         except Exception:
             pass
 
-        # Translate common Postgres error codes cleanly
         status = resp.status_code
         if code == "23505":
             status = 409
@@ -75,9 +69,7 @@ class PostgRESTClient:
             status = 403
         elif code == "P0002":
             status = 404
-        elif code == "22023":
-            status = 400
-        elif code == "22P02":
+        elif code in ("22023", "22P02"):
             status = 400
         raise SupabaseError(status_code=status, message=msg, code=code)
 
@@ -117,8 +109,7 @@ class PostgRESTClient:
         returning: bool = True,
     ) -> Any:
         headers = dict(self._headers)
-        prefer_parts = []
-        prefer_parts.append("return=representation" if returning else "return=minimal")
+        prefer_parts = ["return=representation" if returning else "return=minimal"]
         if upsert:
             prefer_parts.append("resolution=merge-duplicates")
         headers["Prefer"] = ",".join(prefer_parts)
@@ -150,44 +141,24 @@ class PostgRESTClient:
             )
         return self._handle_response(resp)
 
-    def delete(self, table: str, match: Dict[str, str], returning: bool = False) -> Any:
-        headers = dict(self._headers)
-        headers["Prefer"] = "return=representation" if returning else "return=minimal"
-        with httpx.Client(timeout=self._timeout) as client:
-            resp = client.delete(
-                f"{self.rest_url}/{table}",
-                headers=headers,
-                params=match,
-            )
-        return self._handle_response(resp)
 
-    def rpc(self, function_name: str, args: Optional[Dict[str, Any]] = None) -> Any:
-        with httpx.Client(timeout=self._timeout) as client:
-            resp = client.post(
-                f"{self.rest_url}/rpc/{function_name}",
-                headers=self._headers,
-                json=args or {},
-            )
-        return self._handle_response(resp)
-
-
-def get_user_client(access_token: str) -> PostgRESTClient:
-    """Return a PostgREST client scoped to the authenticated user's JWT (RLS enforced)."""
-    if not config.is_supabase_user_rls_configured():
+def get_admin_client() -> PostgRESTClient:
+    """Return server-only Supabase PostgreSQL client (never exposed to frontend)."""
+    if not config.is_supabase_admin_configured():
         raise HTTPException(
             status_code=503,
-            detail="Supabase publishable key / URL is not configured on the server.",
+            detail="Supabase database is not configured on the server (missing SUPABASE_URL or SUPABASE_SECRET_KEY).",
         )
     return PostgRESTClient(
         base_url=config.SUPABASE_URL,
-        api_key=config.SUPABASE_PUBLISHABLE_KEY,
-        bearer_token=access_token,
+        api_key=config.SUPABASE_SECRET_KEY,
+        bearer_token=config.SUPABASE_SECRET_KEY,
     )
 
 
 def get_public_client() -> PostgRESTClient:
-    """Return an unauthenticated anon/publishable client (RLS public-read policies only)."""
-    if not config.is_supabase_user_rls_configured():
+    """Return anon/publishable PostgREST client for public reference tables only."""
+    if not config.is_supabase_public_configured():
         raise HTTPException(
             status_code=503,
             detail="Supabase URL / publishable key is not configured on the server.",
@@ -197,99 +168,3 @@ def get_public_client() -> PostgRESTClient:
         api_key=config.SUPABASE_PUBLISHABLE_KEY,
         bearer_token=config.SUPABASE_PUBLISHABLE_KEY,
     )
-
-
-def get_admin_client() -> PostgRESTClient:
-    """Return a server-only privileged client.
-
-    Use strictly for trusted backend operations AFTER authorizing the caller.
-    """
-    if not config.is_supabase_admin_configured():
-        raise HTTPException(
-            status_code=503,
-            detail="Supabase secret key is not configured on the server.",
-        )
-    return PostgRESTClient(
-        base_url=config.SUPABASE_URL,
-        api_key=config.SUPABASE_SECRET_KEY,
-        bearer_token=config.SUPABASE_SECRET_KEY,
-    )
-
-
-def admin_find_user_by_email(email: str) -> Optional[Dict[str, Any]]:
-    """Lookup an auth.users record by exact email via Supabase Auth Admin API."""
-    if not config.is_supabase_admin_configured():
-        return None
-    normalized = email.strip().lower()
-    headers = {
-        "apikey": config.SUPABASE_SECRET_KEY,
-        "Authorization": f"Bearer {config.SUPABASE_SECRET_KEY}",
-    }
-    page = 1
-    with httpx.Client(timeout=10.0) as client:
-        while page <= 10:
-            resp = client.get(
-                f"{config.SUPABASE_URL}/auth/v1/admin/users",
-                headers=headers,
-                params={"page": str(page), "per_page": "200"},
-            )
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            users = data.get("users", []) if isinstance(data, dict) else []
-            for user in users:
-                if str(user.get("email", "")).strip().lower() == normalized:
-                    return user
-            if len(users) < 200:
-                break
-            page += 1
-    return None
-
-
-def admin_invite_user_by_email(email: str, redirect_to: str, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Invite a NEW user via Supabase Auth Admin API (server-only secret key)."""
-    if not config.is_supabase_admin_configured():
-        raise HTTPException(
-            status_code=503,
-            detail="SUPABASE_SECRET_KEY is required to invite new users by email.",
-        )
-    headers = {
-        "apikey": config.SUPABASE_SECRET_KEY,
-        "Authorization": f"Bearer {config.SUPABASE_SECRET_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload: Dict[str, Any] = {"email": email.strip().lower()}
-    if data:
-        payload["data"] = data
-    with httpx.Client(timeout=12.0) as client:
-        resp = client.post(
-            f"{config.SUPABASE_URL}/auth/v1/invite",
-            headers=headers,
-            params={"redirect_to": redirect_to},
-            json=payload,
-        )
-    if 200 <= resp.status_code < 300:
-        return resp.json()
-    try:
-        err_msg = resp.json().get("msg") or resp.json().get("error_description") or "Invite failed"
-    except Exception:
-        err_msg = f"Supabase Auth invite failed ({resp.status_code})"
-    raise SupabaseError(status_code=resp.status_code, message=str(err_msg))
-
-
-def admin_get_user_email(user_id: str) -> Optional[str]:
-    """Fetch a user's email server-side via Auth Admin API (never expose unnecessarily)."""
-    if not config.is_supabase_admin_configured():
-        return None
-    headers = {
-        "apikey": config.SUPABASE_SECRET_KEY,
-        "Authorization": f"Bearer {config.SUPABASE_SECRET_KEY}",
-    }
-    with httpx.Client(timeout=8.0) as client:
-        resp = client.get(
-            f"{config.SUPABASE_URL}/auth/v1/admin/users/{user_id}",
-            headers=headers,
-        )
-    if resp.status_code == 200:
-        return resp.json().get("email")
-    return None

@@ -1,9 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
-import axios from 'axios'
+import { api } from '../lib/api'
 import TrustPassport from './TrustPassport'
-
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
 export default function SharedResult() {
   const { id } = useParams()
@@ -11,7 +9,7 @@ export default function SharedResult() {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    axios.get(`${API}/result/${id}`)
+    api.get(`/shared/${encodeURIComponent(id)}`)
       .then(r => { setData(r.data); setLoading(false) })
       .catch(() => setLoading(false))
   }, [id])
@@ -23,8 +21,8 @@ export default function SharedResult() {
   )
   if (!data) return (
     <div className="min-h-screen flex items-center justify-center text-stone-500 bg-[#faf8f5]">
-      Shared report not found.
+      Shared report not found or link revoked.
     </div>
   )
-  return <TrustPassport />
+  return <TrustPassport sharedData={data} />
 }

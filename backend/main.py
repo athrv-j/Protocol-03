@@ -7,14 +7,31 @@ import threading
 import urllib.request
 import urllib.parse
 from collections import defaultdict, deque
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Request
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Request, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
 
-from database import init_db, save_analysis, get_analysis, save_community_report, get_community_report_count, verify_sebi_registry
+import config
+from auth import AuthenticatedUser, get_current_user, get_optional_user
+from supabase_client import SupabaseError
+from database import (
+    init_db,
+    save_analysis,
+    get_analysis,
+    get_analysis_by_share_token,
+    create_or_get_share_token,
+    revoke_share_token,
+    get_my_analyses,
+    get_my_alerts,
+    get_my_activity,
+    save_community_report,
+    get_community_report_count,
+    verify_sebi_registry,
+)
+import family_service
 from ai_provider import AIProviderError
 from gemini_service import analyze_message, calculate_risk_iq
 from parallel_analysts import run_parallel_five_perspectives
@@ -74,22 +91,27 @@ def _check_rate_limit(request: Optional[Request], bucket_name: str = "default"):
 app = FastAPI(
     title="Rakshak API",
     description="AI Financial Firewall & Universal Scam Defense",
-    version="1.5.0"
+    version="2.0.0"
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_CORS_ORIGINS,
     allow_credentials=_CORS_ALLOW_CREDENTIALS,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
-# Initialize DB on startup
+
+def _raise_supabase_http(exc: SupabaseError):
+    raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+# Initialize DB connectivity & verify documented cases on startup
 @app.on_event("startup")
 async def startup_event():
-    init_db()
-    print("[Rakshak] Backend started. DB initialized.")
+    status = init_db()
+    print(f"[Rakshak] Backend started. Supabase connected={status.get('connected')}.")
 
 # ── Health ────────────────────────────────────────────────────────────────────
 
@@ -99,7 +121,12 @@ def health():
     return {
         "status": "ok",
         "service": "Rakshak API",
-        "version": "1.5.0",
+        "version": "2.0.0",
+        "database_backend": "supabase_postgresql",
+        "supabase_configured": config.is_supabase_configured(),
+        "supabase_user_rls_configured": config.is_supabase_user_rls_configured(),
+        "supabase_admin_configured": config.is_supabase_admin_configured(),
+        "smtp_configured": config.is_smtp_configured(),
         "groq_configured": availability["groq_ai"] == "CONFIGURED",
         "google_safe_browsing_configured": availability["google_safe_browsing"] == "CONFIGURED",
         "virustotal_configured": availability["virustotal"] == "CONFIGURED",
@@ -240,7 +267,11 @@ def _enrich_link_number_check(analysis_result: dict, entities: dict):
 
 
 @app.post("/analyze/text")
-async def analyze_text(req: TextAnalyzeRequest, request: Request):
+async def analyze_text(
+    req: TextAnalyzeRequest,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     _check_rate_limit(request, "analyze_text")
     if not req.text or len(req.text.strip()) < 2:
         raise HTTPException(status_code=400, detail="Text too short.")
@@ -356,18 +387,36 @@ async def analyze_text(req: TextAnalyzeRequest, request: Request):
                 detail=str(exc),
             )
 
-    # Save to DB (include evidence_package)
-    save_analysis(result_id, {
-        "input_text": text,
-        **gemini_result,
-        "related_cases": related_cases,
-        "risk_iq_score": risk_iq_data.get("score", 0) if risk_iq_data else 0,
-        "evidence_package": evidence_package
-    })
+    # Save to Supabase PostgreSQL owned strictly by verified JWT subject (RLS enforced)
+    try:
+        save_analysis(
+            result_id,
+            {
+                "input_text": text,
+                **gemini_result,
+                "related_cases": related_cases,
+                "risk_iq_score": risk_iq_data.get("score", 0) if risk_iq_data else 0,
+                "evidence_package": evidence_package,
+            },
+            owner_user_id=current_user.user_id,
+            access_token=current_user.access_token,
+            source_type="text",
+        )
+        sharing_info = family_service.apply_family_sharing_for_analysis(
+            access_token=current_user.access_token,
+            owner_user_id=current_user.user_id,
+            analysis_id=result_id,
+            family_signals=family_signals,
+            family_alert=family_alert,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
 
     return {
         "result_id": result_id,
+        "owner_user_id": current_user.user_id,
         "share_url": f"/result/{result_id}",
+        "family_sharing": sharing_info,
         "analysis": gemini_result,
         "unified_verdict": unified_verdict,
         "five_perspectives": gemini_result.get("five_perspectives"),
@@ -389,7 +438,8 @@ async def analyze_text(req: TextAnalyzeRequest, request: Request):
 async def analyze_screenshot(
     request: Request,
     file: UploadFile = File(...),
-    user_flagged_items: str = Form(default="[]")
+    user_flagged_items: str = Form(default="[]"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ):
     _check_rate_limit(request, "analyze_screenshot")
     if not file.content_type or not file.content_type.startswith("image/"):
@@ -511,18 +561,36 @@ async def analyze_screenshot(
                 detail=str(exc),
             )
 
-    save_analysis(result_id, {
-        "input_text": ocr_text,
-        **gemini_result,
-        "related_cases": related_cases,
-        "risk_iq_score": risk_iq_data.get("score", 0) if risk_iq_data else 0,
-        "evidence_package": evidence_package
-    })
+    try:
+        save_analysis(
+            result_id,
+            {
+                "input_text": ocr_text,
+                **gemini_result,
+                "related_cases": related_cases,
+                "risk_iq_score": risk_iq_data.get("score", 0) if risk_iq_data else 0,
+                "evidence_package": evidence_package,
+            },
+            owner_user_id=current_user.user_id,
+            access_token=current_user.access_token,
+            source_type="screenshot_ocr",
+        )
+        sharing_info = family_service.apply_family_sharing_for_analysis(
+            access_token=current_user.access_token,
+            owner_user_id=current_user.user_id,
+            analysis_id=result_id,
+            family_signals=family_signals,
+            family_alert=family_alert,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
 
     return {
         "result_id": result_id,
+        "owner_user_id": current_user.user_id,
         "ocr_text": ocr_text,
         "share_url": f"/result/{result_id}",
+        "family_sharing": sharing_info,
         "analysis": gemini_result,
         "unified_verdict": unified_verdict,
         "five_perspectives": gemini_result.get("five_perspectives"),
@@ -538,19 +606,27 @@ async def analyze_screenshot(
         "risk_iq": risk_iq_data,
     }
 
-# ── Get Saved Result ──────────────────────────────────────────────────────────
+# ── Get Saved Result (Owner or Active Family Member with Share Grant) ─────────
 
 @app.get("/result/{result_id}")
-def get_result(result_id: str):
-    result = get_analysis(result_id)
+def get_result(
+    result_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        result = get_analysis(
+            result_id,
+            access_token=current_user.access_token,
+            requester_user_id=current_user.user_id,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
     if not result:
-        raise HTTPException(status_code=404, detail="Result not found.")
-    # Rebuild graph for this result
+        raise HTTPException(status_code=404, detail="Result not found or access denied.")
     graph_data = build_graph(
         entities=result.get("entities", {}),
         current_case_id=result_id
     )
-    # Rebuild evidence package for saved results
     ev_entities = result.get("entities", {})
     sebi_verif = result.get("trust_passport", {}).get("sebi_registry_verification", {})
     ev_related = result.get("related_cases", [])
@@ -570,6 +646,48 @@ def get_result(result_id: str):
         evidence_package["hero_status"] = "NON-FINANCIAL / NO RISK"
     return {
         "result_id": result_id,
+        "is_owner": result.get("owner_user_id") == current_user.user_id,
+        "owner_user_id": result.get("owner_user_id"),
+        "input_text_redacted": bool(result.get("input_text_redacted", False)),
+        "analysis": result,
+        "unified_verdict": result.get("unified_verdict"),
+        "five_perspectives": result.get("five_perspectives"),
+        "analysis_metadata": result.get("analysis_metadata"),
+        "evidence_aggregation": result.get("evidence_aggregation"),
+        "trusted_source_evidence": result.get("trusted_source_evidence"),
+        "threat_intel": result.get("threat_intel"),
+        "evidence_package": evidence_package,
+        "graph": graph_data,
+    }
+
+
+@app.get("/shared/{share_token}")
+def get_public_shared_result(share_token: str):
+    """Fetch an explicitly shared analysis via its unguessable share token (no private data)."""
+    try:
+        result = get_analysis_by_share_token(share_token)
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+    if not result:
+        raise HTTPException(status_code=404, detail="Shared report not found or link revoked.")
+    graph_data = build_graph(
+        entities=result.get("entities", {}),
+        current_case_id=result.get("result_id") or "shared",
+    )
+    ev_entities = result.get("entities", {})
+    sebi_verif = result.get("trust_passport", {}).get("sebi_registry_verification", {})
+    ev_related = result.get("related_cases", [])
+    evidence_package = result.get("evidence_package") or build_evidence_package(
+        analysis_result=result,
+        entities=ev_entities,
+        text="",
+        sebi_verification=sebi_verif,
+        related_cases=ev_related,
+    )
+    return {
+        "result_id": "shared",
+        "is_public_share_view": True,
+        "input_text_redacted": True,
         "analysis": result,
         "unified_verdict": result.get("unified_verdict"),
         "five_perspectives": result.get("five_perspectives"),
@@ -615,12 +733,24 @@ class WhisperReportRequest(BaseModel):
     content: str
 
 @app.post("/whisper/report")
-async def submit_whisper_report(req: WhisperReportRequest):
+async def submit_whisper_report(
+    req: WhisperReportRequest,
+    current_user: Optional[AuthenticatedUser] = Depends(get_optional_user),
+):
     if len(req.content.strip()) < 10:
         raise HTTPException(status_code=400, detail="Content too short.")
     entities = pre_extract_entities(req.content)
     submitter_hash = hashlib.sha256(req.content[:50].encode()).hexdigest()[:16]
-    report_id = save_community_report(req.content, entities, submitter_hash)
+    try:
+        report_id = save_community_report(
+            req.content,
+            entities,
+            submitter_hash,
+            submitted_by=current_user.user_id if current_user else None,
+            access_token=current_user.access_token if current_user else None,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
     return {
         "success": True,
         "report_id": report_id,
@@ -636,26 +766,78 @@ def whisper_stats():
         "message": "Every report helps protect more investors."
     }
 
-# ── WhatsApp Share ────────────────────────────────────────────────────────────
+# ── WhatsApp Share (Tokenized, Owner-Controlled, Revocable) ───────────────────
+
+@app.post("/result/{result_id}/share")
+def enable_public_share(
+    result_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        share = create_or_get_share_token(
+            result_id,
+            owner_user_id=current_user.user_id,
+            access_token=current_user.access_token,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+    share_url = f"{FRONTEND_URL}/shared/{share['share_token']}"
+    return {**share, "share_url": share_url}
+
+
+@app.delete("/result/{result_id}/share")
+def disable_public_share(
+    result_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return revoke_share_token(
+            result_id,
+            owner_user_id=current_user.user_id,
+            access_token=current_user.access_token,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
 
 @app.get("/share/{result_id}")
-def get_share_info(result_id: str):
-    result = get_analysis(result_id)
-    if not result:
-        raise HTTPException(status_code=404, detail="Result not found.")
+def get_share_info(
+    result_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        result = get_analysis(
+            result_id,
+            access_token=current_user.access_token,
+            requester_user_id=current_user.user_id,
+        )
+        if not result:
+            raise HTTPException(status_code=404, detail="Result not found.")
+        if result.get("owner_user_id") != current_user.user_id:
+            raise HTTPException(status_code=403, detail="Only the owner can share this analysis.")
+        share = create_or_get_share_token(
+            result_id,
+            owner_user_id=current_user.user_id,
+            access_token=current_user.access_token,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
     risk = result.get("overall_risk", "unknown")
     summary = result.get("english_summary", "Check this investment message on Rakshak.")
+    public_link = f"{FRONTEND_URL}/shared/{share['share_token']}"
     whatsapp_text = (
-        f"I used Rakshak to check a suspicious investment message.\n"
+        f"I used Rakshak to check a suspicious message.\n"
         f"Risk Level: {risk.upper()}\n"
         f"{summary}\n\n"
-        f"Check it yourself: {FRONTEND_URL}/result/{result_id}\n"
-        f"Stay safe from financial scams!"
+        f"Check it yourself: {public_link}\n"
+        f"Stay safe from scams!"
     )
     encoded_wa = urllib.parse.quote(whatsapp_text)
     whatsapp_url = f"https://wa.me/?text={encoded_wa}"
     return {
         "result_id": result_id,
+        "share_token": share["share_token"],
+        "share_url": public_link,
         "risk": risk,
         "whatsapp_url": whatsapp_url,
         "share_text": whatsapp_text
@@ -745,14 +927,502 @@ class AskRakshakRequest(BaseModel):
     question: str
 
 @app.post("/analyze/ask")
-async def ask_rakshak(req: AskRakshakRequest):
+async def ask_rakshak(
+    req: AskRakshakRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     if len(req.question.strip()) < 3:
         raise HTTPException(status_code=400, detail="Question too short.")
-    case_data = get_analysis(req.result_id)
+    try:
+        case_data = get_analysis(
+            req.result_id,
+            access_token=current_user.access_token,
+            requester_user_id=current_user.user_id,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
     if not case_data:
-        raise HTTPException(status_code=404, detail="Case not found. Analyze a message first.")
+        raise HTTPException(status_code=404, detail="Case not found or access denied.")
     answer = ask_rakshak_evidence_bound(case_data, req.question)
     return answer
+
+# ── Authenticated Profile, History & Notifications ───────────────────────────
+
+class ProfileUpdateRequest(BaseModel):
+    full_name: Optional[str] = None
+    username: Optional[str] = None
+    avatar_url: Optional[str] = None
+    preferences: Optional[Dict[str, Any]] = None
+
+
+@app.get("/profile")
+def get_profile(current_user: AuthenticatedUser = Depends(get_current_user)):
+    try:
+        return family_service.get_my_profile(
+            current_user.access_token,
+            current_user.user_id,
+            email=current_user.email,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.patch("/profile")
+def patch_profile(
+    req: ProfileUpdateRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.update_my_profile(
+            access_token=current_user.access_token,
+            user_id=current_user.user_id,
+            full_name=req.full_name,
+            username=req.username,
+            avatar_url=req.avatar_url,
+            preferences=req.preferences,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/profiles/username/{username}")
+def lookup_profile_username(
+    username: str,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    _check_rate_limit(request, "username_lookup")
+    try:
+        result = family_service.lookup_username_minimal(current_user.access_token, username)
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+    if not result:
+        raise HTTPException(status_code=404, detail="No user found with that username.")
+    return result
+
+
+@app.get("/my/analyses")
+def my_analyses(
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return {
+            "analyses": get_my_analyses(
+                current_user.access_token, current_user.user_id, limit=limit
+            )
+        }
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/my/alerts")
+def my_alerts(
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return {
+            "alerts": get_my_alerts(
+                current_user.access_token, current_user.user_id, limit=limit
+            )
+        }
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/my/activity")
+def my_activity(
+    limit: int = Query(default=30, ge=1, le=100),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return get_my_activity(
+            current_user.access_token, current_user.user_id, limit=limit
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/notifications")
+def get_notifications(
+    limit: int = Query(default=30, ge=1, le=100),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return {
+            "notifications": family_service.list_notifications(
+                current_user.access_token, current_user.user_id, limit=limit
+            )
+        }
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.post("/notifications/{notification_id}/read")
+def read_notification(
+    notification_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.mark_notification_read(
+            current_user.access_token, current_user.user_id, notification_id
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+# ── Family Group Management, Invitations & Shared Intelligence ───────────────
+
+class FamilyCreateRequest(BaseModel):
+    name: str
+
+
+class FamilyUpdateRequest(BaseModel):
+    name: str
+
+
+class SharingPreferencesRequest(BaseModel):
+    share_future_analyses: bool = False
+    share_alert_summaries: bool = False
+    share_full_message_text: bool = False
+
+
+class EmailInviteRequest(BaseModel):
+    email: str
+
+
+class UsernameInviteRequest(BaseModel):
+    username: str
+
+
+class AcceptInvitationRequest(BaseModel):
+    share_future_analyses: bool = False
+    share_alert_summaries: bool = False
+    share_full_message_text: bool = False
+
+
+@app.post("/families")
+def create_family(
+    req: FamilyCreateRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.create_family(
+            current_user.access_token, current_user.user_id, req.name
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/families")
+def list_families(current_user: AuthenticatedUser = Depends(get_current_user)):
+    try:
+        return {
+            "families": family_service.list_my_families(
+                current_user.access_token, current_user.user_id
+            )
+        }
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/families/{family_id}")
+def get_family(
+    family_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.get_family_details(
+            current_user.access_token, family_id, current_user.user_id
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.patch("/families/{family_id}")
+def patch_family(
+    family_id: str,
+    req: FamilyUpdateRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.rename_family(
+            current_user.access_token, family_id, current_user.user_id, req.name
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/families/{family_id}/members")
+def list_family_members(
+    family_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return {
+            "members": family_service.get_family_members(
+                current_user.access_token, family_id, current_user.user_id
+            )
+        }
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.patch("/families/{family_id}/preferences")
+def patch_family_preferences(
+    family_id: str,
+    req: SharingPreferencesRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.update_member_sharing_preferences(
+            access_token=current_user.access_token,
+            family_id=family_id,
+            user_id=current_user.user_id,
+            share_future_analyses=req.share_future_analyses,
+            share_alert_summaries=req.share_alert_summaries,
+            share_full_message_text=req.share_full_message_text,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.delete("/families/{family_id}/members/{member_user_id}")
+def delete_family_member(
+    family_id: str,
+    member_user_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.remove_family_member(
+            current_user.access_token, family_id, current_user.user_id, member_user_id
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.post("/families/{family_id}/leave")
+def leave_family(
+    family_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.leave_family(
+            current_user.access_token, family_id, current_user.user_id
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.post("/families/{family_id}/invitations/email")
+def create_email_invitation(
+    family_id: str,
+    req: EmailInviteRequest,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    _check_rate_limit(request, "invite_email")
+    try:
+        return family_service.invite_by_email(
+            current_user.access_token, family_id, current_user.user_id, req.email
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.post("/families/{family_id}/invitations/username")
+def create_username_invitation(
+    family_id: str,
+    req: UsernameInviteRequest,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    _check_rate_limit(request, "invite_username")
+    try:
+        return family_service.invite_by_username(
+            current_user.access_token, family_id, current_user.user_id, req.username
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/families/{family_id}/invitations")
+def list_family_invitations(
+    family_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return {
+            "invitations": family_service.list_family_invitations_admin(
+                current_user.access_token, family_id, current_user.user_id
+            )
+        }
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/family-invitations")
+def list_my_family_invitations(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return {
+            "invitations": family_service.list_my_invitations(
+                current_user.access_token, current_user.user_id, email=current_user.email
+            )
+        }
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/family-invitations/preview")
+def preview_family_invitation(
+    token: str = Query(..., min_length=20),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.preview_invitation_by_token(token)
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.post("/family-invitations/{invitation_id}/accept")
+def accept_family_invitation(
+    invitation_id: str,
+    req: AcceptInvitationRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.accept_invitation(
+            access_token=current_user.access_token,
+            invitation_id=invitation_id,
+            user_id=current_user.user_id,
+            share_future_analyses=req.share_future_analyses,
+            share_alert_summaries=req.share_alert_summaries,
+            share_full_message_text=req.share_full_message_text,
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.post("/family-invitations/{invitation_id}/decline")
+def decline_family_invitation(
+    invitation_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.decline_invitation(
+            current_user.access_token, invitation_id, current_user.user_id, email=current_user.email
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.post("/family-invitations/{invitation_id}/revoke")
+def revoke_family_invitation(
+    invitation_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.revoke_invitation(
+            current_user.access_token, invitation_id, current_user.user_id
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.post("/family-invitations/{invitation_id}/resend")
+def resend_family_invitation(
+    invitation_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.resend_invitation(
+            current_user.access_token, invitation_id, current_user.user_id
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/families/{family_id}/activity")
+def get_family_activity_route(
+    family_id: str,
+    limit: int = Query(default=40, ge=1, le=100),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return family_service.get_family_activity(
+            current_user.access_token, family_id, current_user.user_id, limit=limit
+        )
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/families/{family_id}/analyses")
+def get_family_analyses_route(
+    family_id: str,
+    member_user_id: Optional[str] = Query(default=None),
+    verdict: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return {
+            "analyses": family_service.get_family_analyses(
+                access_token=current_user.access_token,
+                family_id=family_id,
+                caller_user_id=current_user.user_id,
+                member_user_id=member_user_id,
+                verdict=verdict,
+                category=category,
+                date_from=date_from,
+                date_to=date_to,
+                limit=limit,
+            )
+        }
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/families/{family_id}/alerts")
+def get_family_alerts_route(
+    family_id: str,
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return {
+            "alerts": family_service.get_family_alerts(
+                current_user.access_token, family_id, current_user.user_id, limit=limit
+            )
+        }
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
+
+
+@app.get("/families/{family_id}/members/{member_user_id}/analyses")
+def get_family_member_analyses_route(
+    family_id: str,
+    member_user_id: str,
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return {
+            "analyses": family_service.get_family_analyses(
+                access_token=current_user.access_token,
+                family_id=family_id,
+                caller_user_id=current_user.user_id,
+                member_user_id=member_user_id,
+                limit=limit,
+            )
+        }
+    except SupabaseError as exc:
+        _raise_supabase_http(exc)
 
 # ── Demo Cases ────────────────────────────────────────────────────────────────
 

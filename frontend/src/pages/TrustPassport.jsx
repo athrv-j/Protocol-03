@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
 import { useParams, useLocation, Link } from 'react-router-dom'
-import axios from 'axios'
+import { api } from '../lib/api'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Shield, AlertTriangle, CheckCircle2, XCircle, Info,
@@ -106,10 +106,10 @@ function ProvenanceBadge({ provenance }) {
   )
 }
 
-export default function TrustPassport() {
+export default function TrustPassport({ sharedData = null }) {
   const { id } = useParams()
   const loc = useLocation()
-  const stateData = loc.state
+  const stateData = sharedData || loc.state
   const { t, lang, currentLanguage } = useLanguage()
 
   const [data, setData] = useState(stateData || null)
@@ -154,7 +154,7 @@ export default function TrustPassport() {
 
   useEffect(() => {
     if (!stateData) {
-      axios.get(`${API}/result/${id}`)
+      api.get(`/result/${id}`)
         .then(r => { setData(r.data); setLoading(false) })
         .catch(() => setLoading(false))
     }
@@ -322,7 +322,7 @@ export default function TrustPassport() {
     if (!askQuestion.trim() || askQuestion.length < 3) return
     setAskLoading(true)
     try {
-      const res = await axios.post(`${API}/analyze/ask`, {
+      const res = await api.post('/analyze/ask', {
         result_id: id,
         question: askQuestion.trim()
       })

@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import axios from 'axios'
 import { motion } from 'framer-motion'
 import toast from 'react-hot-toast'
+import { api } from '../lib/api'
+import FamilyGroupPanel from '../components/FamilyGroupPanel'
 import {
   Users,
   ShieldAlert,
@@ -19,8 +20,6 @@ import {
   ShieldCheck,
   Lock,
 } from 'lucide-react'
-
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
 // Clearly labelled FICTIONAL demonstration phrase — NEVER real user secrets, NEVER sent to Groq/backend.
 const DEMO_PHRASE = 'BLUE MANGO 42'
@@ -91,7 +90,7 @@ export default function FamilyShield() {
     setChecking(true)
     setResult(null)
     try {
-      const res = await axios.post(`${API}/analyze/text`, { text: message.trim() })
+      const res = await api.post('/analyze/text', { text: message.trim() })
       setResult(res.data)
     } catch (err) {
       const raw = err.response?.data?.detail
@@ -158,6 +157,9 @@ export default function FamilyShield() {
             </span>
           </div>
         </motion.div>
+
+        {/* ── Multi-User Family Protection Groups, Invites & Shared History ── */}
+        <FamilyGroupPanel />
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* ── Fictional Safe-Word Demonstration (100% Client-Side) ──────── */}

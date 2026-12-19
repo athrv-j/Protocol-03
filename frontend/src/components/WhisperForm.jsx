@@ -1,10 +1,8 @@
 import { useState } from 'react'
-import axios from 'axios'
+import { api } from '../lib/api'
 import toast from 'react-hot-toast'
 import { motion } from 'framer-motion'
 import { Users, Send, CheckCircle2, Loader2 } from 'lucide-react'
-
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
 export default function WhisperForm() {
   const [content, setContent] = useState('')
@@ -16,7 +14,7 @@ export default function WhisperForm() {
     if (!content.trim() || content.length < 10) { toast.error('Please describe the suspicious message.'); return }
     setLoading(true)
     try {
-      const r = await axios.post(`${API}/whisper/report`, { content: content.trim() })
+      const r = await api.post('/whisper/report', { content: content.trim() })
       setDone(true)
       setTotalReports(r.data.total_reports)
       toast.success('Report submitted! Thank you for protecting the community.')

@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
-import axios from 'axios'
+import { api } from '../lib/api'
 import toast from 'react-hot-toast'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
@@ -10,8 +10,6 @@ import {
 } from 'lucide-react'
 import { useLanguage, LANGUAGES } from '../context/LanguageContext'
 import AnalysisAnimation from '../components/AnalysisAnimation'
-
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
 const INVESTIGATION_STAGES = [
   { id: 1, label: 'Reading message', detail: 'Extracting text from submission', icon: FileText, duration: 800 },
@@ -255,11 +253,11 @@ export default function Analyze() {
     try {
       let res
       if (mode === 'text') {
-        res = await axios.post(`${API}/analyze/text`, { text: text.trim() })
+        res = await api.post('/analyze/text', { text: text.trim() })
       } else {
         const form = new FormData()
         form.append('file', imageFile)
-        res = await axios.post(`${API}/analyze/screenshot`, form)
+        res = await api.post('/analyze/screenshot', form)
       }
       setPendingResult(res.data)
       setApiDone(true)
